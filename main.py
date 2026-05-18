@@ -2,22 +2,19 @@ import requests
 from bs4 import BeautifulSoup
 from datetime import datetime
 import pandas as pd
-import os
 import boto3
+
 from io import BytesIO
 from botocore.exceptions import ClientError
 
-
-# Caminho do arquivo correto
-caminho_arquivo = "seguidores.parquet"
-
 # ==========================
-# Configuração
+# CONFIG
 # ==========================
+
 s3 = boto3.client('s3')
-bucket_name = "arqs-bucket"
-file_name = caminho_arquivo
 
+bucket_name = "arqs-bucket"
+file_name = "seguidores.parquet"
 
 empresas = [
   "brf-sadia-brazil",  
@@ -37,80 +34,137 @@ empresas = [
   "caixa-economica-federal",
 ]
 
+# ==========================
+# LAMBDA HANDLER
+# ==========================
 
-
-for empresa in empresas:
-    url = f"https://br.linkedin.com/company/{empresa}"
-    headers = {
-        "User-Agent": "Mozilla/5.0"
-    }
-
-    response = requests.get(url, headers=headers)
-    soup = BeautifulSoup(response.text, 'html.parser')
+def lambda_handler(event, context):
 
     dados = []
 
-    data_hoje = datetime.now().strftime('%d/%m/%Y')
-    hora_hoje = datetime.now().strftime('%H:%M:%S')
+    for empresa_slug in empresas:
 
-    empresa = soup.find('h1')
-    nicho = soup.find_all('h2')
-    seguidores = soup.find_all('h3')
-    frase = soup.find_all('h4')
+        try:
 
-    dados.append({
-        "Data":data_hoje,
-        "Hora":hora_hoje,
-        "Empresa":empresa.get_text(strip=True),
-        "Nicho":nicho[0].get_text(strip=True),
-        "Seguidores":seguidores[0].get_text(strip=True),
-        "Frase":frase[0].get_text(strip=True)
-    })
+            url = f"https://br.linkedin.com/company/{empresa_slug}"
 
-    df = pd.DataFrame(dados) 
-    df['Cidade'] = df['Seguidores'].str.split('SC').str[0]
-    df['Seguidores'] = df['Seguidores'].str.split('SC').str[-1].str.replace('seguidores','')
+            headers = {
+                "User-Agent": "Mozilla/5.0"
+            }
 
+            response = requests.get(
+                url,
+                headers=headers,
+                timeout=30
+            )
+
+            response.raise_for_status()
+
+            soup = BeautifulSoup(
+                response.text,
+                'html.parser'
+            )
+
+            data_hoje = datetime.now().strftime('%d/%m/%Y')
+            hora_hoje = datetime.now().strftime('%H:%M:%S')
+
+            empresa_nome = soup.find('h1')
+            nicho = soup.find_all('h2')
+            seguidores = soup.find_all('h3')
+            frase = soup.find_all('h4')
+
+            # validação
+            if not empresa_nome:
+                print(f"Empresa não encontrada: {empresa_slug}")
+                continue
+
+            dados.append({
+                "Data": data_hoje,
+                "Hora": hora_hoje,
+                "Empresa": empresa_nome.get_text(strip=True),
+                "Nicho": nicho[0].get_text(strip=True) if nicho else None,
+                "Seguidores": seguidores[0].get_text(strip=True) if seguidores else None,
+                "Frase": frase[0].get_text(strip=True) if frase else None
+            })
+
+        except Exception as e:
+
+            print(f"Erro empresa {empresa_slug}: {e}")
 
     # ==========================
-    # LER PARQUET DO S3
+    # DATAFRAME NOVO
+    # ==========================
+
+    df = pd.DataFrame(dados)
+
+    if df.empty:
+
+        return {
+            "statusCode": 400,
+            "body": "Nenhum dado coletado"
+        }
+
+    # ==========================
+    # TRANSFORMAÇÕES
+    # ==========================
+
+    df['Cidade'] = (
+        df['Seguidores']
+        .astype(str)
+        .str.split('SC')
+        .str[0]
+    )
+
+    df['Seguidores'] = (
+        df['Seguidores']
+        .astype(str)
+        .str.split('SC')
+        .str[-1]
+        .str.replace('seguidores', '', regex=False)
+        .str.strip()
+    )
+
+    # ==========================
+    # LER PARQUET S3
     # ==========================
 
     try:
-        print("Lendo parquet existente no s3... ")
+
+        print("Lendo parquet existente no S3...")
 
         obj = s3.get_object(
-        Bucket=bucket_name,
-        Key=file_name
-    )  
+            Bucket=bucket_name,
+            Key=file_name
+        )
+
         df_existente = pd.read_parquet(
             BytesIO(obj['Body'].read())
         )
 
         df_final = pd.concat(
-            [df_existente, df], 
-            ignore_index=True)
+            [df_existente, df],
+            ignore_index=True
+        )
 
     except ClientError as e:
 
-        # arquivo ainda não existe
         if e.response['Error']['Code'] == 'NoSuchKey':
 
-            print("Arquivo não existe no S3. Criando novo...")
+            print("Arquivo não existe. Criando novo.")
 
             df_final = df
 
         else:
             raise e
-    
+
     # ==========================
     # REMOVE DUPLICIDADE
     # ==========================
 
-    df_final = df_final.drop_duplicates()   
+    df_final = df_final.drop_duplicates()
 
     # ==========================
-    # SALVA PARQUET EM MEMÓRIA
+    # PARQUET EM MEMÓRIA
     # ==========================
 
     buffer = BytesIO()
@@ -125,10 +179,16 @@ for empresa in empresas:
     # ==========================
     # UPLOAD S3
     # ==========================
+
     s3.put_object(
         Bucket=bucket_name,
         Key=file_name,
         Body=buffer.getvalue()
-)
+    )
+
     print("Parquet atualizado no S3 com sucesso!")
-    print(df_final)
+
+    return {
+        "statusCode": 200,
+        "body": f"{len(df_final)} registros processados"
+    }
