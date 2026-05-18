@@ -71,43 +71,64 @@ for empresa in empresas:
     df['Cidade'] = df['Seguidores'].str.split('SC').str[0]
     df['Seguidores'] = df['Seguidores'].str.split('SC').str[-1].str.replace('seguidores','')
 
-    # --- Lógica de Persistência (Verificação e Criação) ---
-    # Se o arquivo não existir, criamos o DataFrame final apenas com os dados novos
-    if not os.path.exists(caminho_arquivo):
-        print(f"O arquivo {caminho_arquivo} não existe. Criando um novo...")
-        df_final = df
-        
-    else:
-        # Se o arquivo já existir, lê o histórico para fazer o append
-        print(f"Arquivo {caminho_arquivo} encontrado. Lendo dados existentes...")
-        try:
-            df_existente = pd.read_parquet(caminho_arquivo)
 
-            # Garante que o histórico também tenha a coluna como string para o concat não falhar
-            if "Seguidores" in df_existente.columns:
-                df_existente["Seguidores"] = df_existente["Seguidores"].astype(
-                    str
-                )
+    # ==========================
+    # LER PARQUET DO S3
+    # ==========================
 
-            df_final = pd.concat([df_existente, df], ignore_index=True)
-        except Exception as e:
-            # Caso o arquivo existente esteja com o Schema quebrado/incompatível,
-            # o script avisa, ignora o arquivo corrompido e cria um novo por cima.
-            print(
-                f"Erro ao ler o arquivo existente (Schema incompatível): {e}"
-            )
-            print("Sobrescrevendo com um novo arquivo corrigido...")
+    try:
+        print("Lendo parquet existente no s3... ")
+
+        obj = s3.get_object(
+        Bucket=bucket_name,
+        Key=file_name
+    )  
+        df_existente = pd.read_parquet(
+            BytesIO(obj['Body'].read())
+        )
+
+        df_final = pd.concat(
+            [df_existente, df], 
+            ignore_index=True)
+
+    except ClientError as e:
+
+        # arquivo ainda não existe
+        if e.response['Error']['Code'] == 'NoSuchKey':
+
+            print("Arquivo não existe no S3. Criando novo...")
+
             df_final = df
 
-    # Remove a coluna temporária antes de salvar
-    if "Seguidores_Raw" in df_final.columns:
-        df_final = df_final.drop(columns=["Seguidores_Raw"])
+        else:
+            raise e
+    
+    # ==========================
+    # REMOVE DUPLICIDADE
+    # ==========================
 
-    # Salva o arquivo final (criando ou atualizando)
-    df_final.to_parquet(caminho_arquivo, index=False)
-    print("Dados salvos com sucesso!")
+    df_final = df_final.drop_duplicates()   
+
+    # ==========================
+    # SALVA PARQUET EM MEMÓRIA
+    # ==========================
+
+    buffer = BytesIO()
+
+    df_final.to_parquet(
+        buffer,
+        index=False
+    )
+
+    buffer.seek(0)
+
+    # ==========================
+    # UPLOAD S3
+    # ==========================
+    s3.put_object(
+        Bucket=bucket_name,
+        Key=file_name,
+        Body=buffer.getvalue()
+)
+    print("Parquet atualizado no S3 com sucesso!")
     print(df_final)
-
-    # Upload para S3
-    s3.upload_file(caminho_arquivo, bucket_name, file_name)
-    print("Arquivo enviado para S3 com sucesso!")
